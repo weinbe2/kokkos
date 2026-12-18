@@ -178,6 +178,17 @@ __device__ __forceinline__ bool cuda_vector_is_elected(unsigned& leader_lane) {
 }
 #endif
 
+/// \brief True on exactly one lane of the first team thread. Requires
+///        blockDim.x == 32, so that each team thread is one full warp.
+///
+/// The team rank is broadcast from lane 0, which lets the compiler prove it is
+/// the same on every lane of the warp: the first warp then calls
+/// cuda_vector_is_elected() convergently, and the other warps skip it.
+__device__ __forceinline__ bool cuda_team_is_elected() {
+  const unsigned team_rank = __shfl_sync(0xffffffffu, threadIdx.y, 0);
+  return team_rank == 0u && cuda_vector_is_elected();
+}
+
 /// \brief Synchronize the vector lanes of the calling team thread.
 ///
 /// __syncwarp over cuda_team_vector_mask(vector_length, threadIdx.y): waits
@@ -750,6 +761,14 @@ KOKKOS_INLINE_FUNCTION
 Impl::ThreadSingleStruct<Impl::CudaTeamMember> PerTeam(
     const Impl::CudaTeamMember& thread) {
   return Impl::ThreadSingleStruct<Impl::CudaTeamMember>(thread);
+}
+
+template <int VectorLength>
+KOKKOS_INLINE_FUNCTION
+    Impl::ThreadSingleStruct<Impl::CudaStaticVectorTeamMember<VectorLength>>
+    PerTeam(const Impl::CudaStaticVectorTeamMember<VectorLength>& thread) {
+  return Impl::ThreadSingleStruct<
+      Impl::CudaStaticVectorTeamMember<VectorLength>>(thread);
 }
 
 KOKKOS_INLINE_FUNCTION
@@ -1692,6 +1711,35 @@ KOKKOS_INLINE_FUNCTION void cuda_vector_single(VectorLength vector_length,
       }))
 }
 
+/// \brief single(PerTeam): lambda() runs on one lane of the team, then the
+///        vector lanes synchronize. vector_length is blockDim.x or a
+///        CudaStaticVectorLength.
+///
+/// The lane is the first lane of the first team thread, or for
+/// CudaStaticVectorLength<32> the one chosen by cuda_team_is_elected().
+template <class VectorLength, class FunctorType>
+KOKKOS_INLINE_FUNCTION void cuda_team_single(VectorLength vector_length,
+                                             const FunctorType& lambda) {
+  (void)vector_length;
+  (void)lambda;
+  KOKKOS_IF_ON_DEVICE((
+      if constexpr (cuda_vector_length_is_one_v<VectorLength>) {
+        if (threadIdx.y == 0) {
+          lambda();
+        }
+      } else if constexpr (cuda_vector_length_is_warp_v<VectorLength>) {
+        if (cuda_team_is_elected()) {
+          lambda();
+        }
+      } else {
+        if (threadIdx.x == 0 && threadIdx.y == 0) {
+          lambda();
+        }
+      }
+
+      cuda_team_vector_barrier(vector_length);))
+}
+
 }  // namespace Impl
 
 template <class FunctorType>
@@ -1718,8 +1766,18 @@ KOKKOS_INLINE_FUNCTION void single(
     const Impl::ThreadSingleStruct<Impl::CudaTeamMember>&,
     const FunctorType& lambda) {
   (void)lambda;
-  KOKKOS_IF_ON_DEVICE((if (threadIdx.x == 0 && threadIdx.y == 0) { lambda(); }))
-  Impl::cuda_team_vector_barrier();
+  KOKKOS_IF_ON_DEVICE((Impl::cuda_team_single(blockDim.x, lambda);))
+}
+
+template <int VectorLength, class FunctorType>
+KOKKOS_INLINE_FUNCTION void single(
+    const Impl::ThreadSingleStruct<
+        Impl::CudaStaticVectorTeamMember<VectorLength>>&,
+    const FunctorType& lambda) {
+  (void)lambda;
+  KOKKOS_IF_ON_DEVICE(
+      (Impl::cuda_team_single(Impl::CudaStaticVectorLength<VectorLength>{},
+                              lambda);))
 }
 
 template <class FunctorType, class ValueType>
@@ -1746,6 +1804,20 @@ KOKKOS_INLINE_FUNCTION void single(
 template <class FunctorType, class ValueType>
 KOKKOS_INLINE_FUNCTION void single(
     const Impl::ThreadSingleStruct<Impl::CudaTeamMember>& single_struct,
+    const FunctorType& lambda, ValueType& val) {
+  (void)single_struct;
+  (void)lambda;
+  (void)val;
+  KOKKOS_IF_ON_DEVICE(
+      (if (threadIdx.x == 0 && threadIdx.y == 0) { lambda(val); }
+
+       single_struct.team_member.team_broadcast(val, 0);))
+}
+
+template <int VectorLength, class FunctorType, class ValueType>
+KOKKOS_INLINE_FUNCTION void single(
+    const Impl::ThreadSingleStruct<
+        Impl::CudaStaticVectorTeamMember<VectorLength>>& single_struct,
     const FunctorType& lambda, ValueType& val) {
   (void)single_struct;
   (void)lambda;

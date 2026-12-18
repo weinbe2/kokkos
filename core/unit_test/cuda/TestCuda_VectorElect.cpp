@@ -41,6 +41,19 @@ struct VectorElectFunctor {
   }
 };
 
+/// Records, for every lane of every team thread, whether
+/// Impl::cuda_team_is_elected elected it.
+struct TeamElectFunctor {
+  Kokkos::View<int***, Kokkos::CudaSpace> elected;
+
+  KOKKOS_FUNCTION void operator()(const elect_policy::member_type& team) const {
+    (void)team;
+    KOKKOS_IF_ON_DEVICE(
+        (elected(team.league_rank(), team.team_rank(), threadIdx.x) =
+             Kokkos::Impl::cuda_team_is_elected();))
+  }
+};
+
 }  // namespace
 
 /// Impl::cuda_vector_is_elected elects exactly one lane of each warp, and the
@@ -90,6 +103,35 @@ TEST(cuda, vector_is_elected) {
                 static_cast<unsigned>(elected_lane))
           << "league " << league << ", team thread " << rank;
     }
+  }
+}
+
+/// Impl::cuda_team_is_elected elects exactly one lane of each team, in its
+/// first team thread.
+TEST(cuda, team_is_elected) {
+  constexpr int league_size = 4;
+  constexpr int team_size   = 4;
+
+  TeamElectFunctor functor{Kokkos::View<int***, Kokkos::CudaSpace>(
+      "elected", league_size, team_size, warp_size)};
+  Kokkos::parallel_for(elect_policy(league_size, team_size), functor);
+
+  auto elected =
+      Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, functor.elected);
+
+  for (int league = 0; league < league_size; ++league) {
+    int num_elected = 0;
+    for (int rank = 0; rank < team_size; ++rank) {
+      for (int lane = 0; lane < warp_size; ++lane) {
+        num_elected += elected(league, rank, lane);
+        if (rank != 0) {
+          EXPECT_EQ(elected(league, rank, lane), 0)
+              << "league " << league << ", team thread " << rank << ", lane "
+              << lane;
+        }
+      }
+    }
+    EXPECT_EQ(num_elected, 1) << "league " << league;
   }
 }
 

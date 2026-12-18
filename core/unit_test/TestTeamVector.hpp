@@ -1212,7 +1212,8 @@ namespace {
 using runtime_policy = Kokkos::TeamPolicy<TEST_EXECSPACE>;
 
 /// StaticVectorLength<1> needs no shuffles, <8> uses partial-warp masks, and
-/// <32> uses full-warp masks and elect.sync in single(PerThread).
+/// <32> uses full-warp masks and elect.sync in single(PerThread) and
+/// single(PerTeam).
 template <int N>
 using static_policy =
     Kokkos::TeamPolicy<TEST_EXECSPACE,
@@ -1296,6 +1297,8 @@ enum class VectorOperationCheck {
   single_broadcast,
   single_complex_broadcast,
   single_once,
+  team_single_broadcast,
+  team_single_once,
   vector_for,
   vector_count_reduce,
   complex_reduce,
@@ -1311,6 +1314,8 @@ constexpr const char *vector_operation_check_names[] = {
     "single(PerThread) broadcast",
     "single(PerThread) broadcast of complex",
     "single(PerThread) runs once",
+    "single(PerTeam) broadcast",
+    "single(PerTeam) runs once",
     "parallel_for",
     "parallel_reduce over ThreadVectorRange(team, count)",
     "parallel_reduce of complex",
@@ -1323,9 +1328,9 @@ constexpr const char *vector_operation_check_names[] = {
 static_assert(std::size(vector_operation_check_names) ==
               static_cast<std::size_t>(VectorOperationCheck::count));
 
-/// single(PerThread), and the ThreadVectorRange, TeamVectorRange and
-/// TeamThreadRange operations not covered by run_reducers, over [begin, end).
-/// Each lane checks every result it receives.
+/// single(PerThread) and single(PerTeam), and the ThreadVectorRange,
+/// TeamVectorRange and TeamThreadRange operations not covered by run_reducers,
+/// over [begin, end). Each lane checks every result it receives.
 template <class Policy>
 void run_vector_operations(int begin, int end) {
   using member_t = typename Policy::member_type;
@@ -1337,6 +1342,8 @@ void run_vector_operations(int begin, int end) {
       "thread_sums", policy.league_size(), policy.team_size());
   Kokkos::View<int **, TEST_EXECSPACE> single_counts(
       "single_counts", policy.league_size(), policy.team_size());
+  Kokkos::View<int *, TEST_EXECSPACE> team_single_counts("team_single_counts",
+                                                         policy.league_size());
   Kokkos::View<long *, TEST_EXECSPACE> team_vector_sums("team_vector_sums",
                                                         policy.league_size());
 
@@ -1372,6 +1379,19 @@ void run_vector_operations(int begin, int end) {
           Kokkos::atomic_add(&single_counts(league_rank, team_rank), 1);
         });
         check(Check::single_once, single_counts(league_rank, team_rank) == 1);
+
+        int team_single_value = 0;
+        Kokkos::single(
+            Kokkos::PerTeam(team), [&](int &val) { val = end + league_rank; },
+            team_single_value);
+        check(Check::team_single_broadcast,
+              team_single_value == end + league_rank);
+
+        Kokkos::single(Kokkos::PerTeam(team), [&]() {
+          Kokkos::atomic_add(&team_single_counts(league_rank), 1);
+        });
+        team.team_barrier();
+        check(Check::team_single_once, team_single_counts(league_rank) == 1);
 
         Kokkos::parallel_for(range, [&](const int i) {
           Kokkos::atomic_add(&thread_sums(league_rank, team_rank), long(i));

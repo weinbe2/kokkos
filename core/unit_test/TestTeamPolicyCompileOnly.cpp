@@ -89,11 +89,16 @@ static_assert(
     std::is_base_of_v<thread_vector_begin_end_t<cuda_member_t>,
                       thread_vector_begin_end_t<cuda_static_member_t>>);
 
-// PerThread over the static member type keeps that type, so single(PerThread)
-// uses the StaticVectorLength overloads.
+// PerThread and PerTeam over the static member type keep that type, so
+// single uses the StaticVectorLength overloads.
 static_assert(
     std::is_same_v<
         decltype(Kokkos::PerThread(std::declval<const cuda_static_member_t&>())
+                     .team_member),
+        const cuda_static_member_t&>);
+static_assert(
+    std::is_same_v<
+        decltype(Kokkos::PerTeam(std::declval<const cuda_static_member_t&>())
                      .team_member),
         const cuda_static_member_t&>);
 
