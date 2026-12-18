@@ -1300,6 +1300,7 @@ enum class VectorOperationCheck {
   vector_count_reduce,
   complex_reduce,
   complex_scan,
+  team_vector_for,
   team_vector_reduce,
   team_thread_reduce,
   count
@@ -1313,6 +1314,7 @@ constexpr const char *vector_operation_check_names[] = {
     "parallel_reduce over ThreadVectorRange(team, count)",
     "parallel_reduce of complex",
     "parallel_scan of complex",
+    "parallel_for over TeamVectorRange",
     "parallel_reduce over TeamVectorRange",
     "parallel_reduce over TeamThreadRange",
 };
@@ -1333,6 +1335,8 @@ void run_vector_operations(int begin, int end) {
       "thread_sums", policy.league_size(), policy.team_size());
   Kokkos::View<int **, TEST_EXECSPACE> single_counts(
       "single_counts", policy.league_size(), policy.team_size());
+  Kokkos::View<long *, TEST_EXECSPACE> team_vector_sums("team_vector_sums",
+                                                        policy.league_size());
 
   Kokkos::parallel_for(
       policy, KOKKOS_LAMBDA(const member_t &team) {
@@ -1395,6 +1399,15 @@ void run_vector_operations(int begin, int end) {
                 check(Check::complex_scan, val == complex_range_sum(begin, i));
               val += complex_contribution(i);
             });
+
+        Kokkos::parallel_for(
+            Kokkos::TeamVectorRange(team, end - begin), [&](const int k) {
+              Kokkos::atomic_add(&team_vector_sums(league_rank),
+                                 long(begin + k));
+            });
+        team.team_barrier();
+        check(Check::team_vector_for,
+              team_vector_sums(league_rank) == expected_sum);
 
         // The Cuda StaticVectorLength member type has no overloads for these,
         // so they use the CudaTeamMember ones.

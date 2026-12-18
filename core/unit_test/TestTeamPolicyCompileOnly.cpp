@@ -55,6 +55,19 @@ static_assert(
 using cuda_static_member_t =
     Kokkos::TeamPolicy<Kokkos::Cuda, StaticVectorLength<4>>::member_type;
 
+// TeamVectorRange over the static member type keeps that type, so its
+// operations use the StaticVectorLength overloads.
+static_assert(
+    std::is_same_v<decltype(Kokkos::TeamVectorRange(
+                                std::declval<const cuda_static_member_t&>(), 8)
+                                .member),
+                   const cuda_static_member_t&>);
+static_assert(std::is_same_v<
+              decltype(Kokkos::TeamVectorRange(
+                           std::declval<const cuda_static_member_t&>(), 2, 8)
+                           .member),
+              const cuda_static_member_t&>);
+
 using cuda_member_t = Kokkos::TeamPolicy<Kokkos::Cuda>::member_type;
 
 template <class Member>
