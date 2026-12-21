@@ -296,8 +296,10 @@ class CudaTeamMember {
   using team_handle          = CudaTeamMember;
   using thread_handle        = ThreadHandleType<team_handle>;
 
- private:
+ protected:
   mutable void* m_team_reduce;
+
+ private:
   scratch_memory_space m_team_shared;
   int m_team_reduce_size;
   int m_league_rank;
@@ -564,6 +566,29 @@ class CudaStaticVectorTeamMember : public CudaTeamMember {
     KOKKOS_IF_ON_DEVICE(
         (cuda_vector_reduce(CudaStaticVectorLength<VectorLength>{},
                             wrapped_reducer, value);))
+  }
+
+  /// \brief f(val) runs on the lane chosen by cuda_team_is_elected(), which
+  ///        writes val to shared memory for every thread of the team to read.
+  template <class Closure, class ValueType>
+  KOKKOS_FUNCTION void impl_team_elected_broadcast(Closure const& f,
+                                                   ValueType& val) const {
+    static_assert(
+        VectorLength == 32,
+        "cuda_team_is_elected requires one full warp per team thread");
+    (void)f;
+    (void)val;
+    KOKKOS_IF_ON_DEVICE((
+        // Wait for shared data write until all threads arrive here
+        __syncthreads();
+        // The elected lane computes and writes the shared data
+        if (cuda_team_is_elected()) {
+          f(val);
+          *((ValueType*)m_team_reduce) = val;
+        }
+        // Wait for shared data read until the elected lane writes
+        __syncthreads();
+        val = *((ValueType*)m_team_reduce);))
   }
 };
 
@@ -1740,6 +1765,41 @@ KOKKOS_INLINE_FUNCTION void cuda_team_single(VectorLength vector_length,
       cuda_team_vector_barrier(vector_length);))
 }
 
+/// \brief single(PerTeam) with a value: lambda(val) runs on one lane of the
+///        team, chosen as for cuda_team_single(vector_length, lambda), and val
+///        is broadcast to the team. vector_length is blockDim.x or a
+///        CudaStaticVectorLength.
+///
+/// For CudaStaticVectorLength<32>, member is a CudaStaticVectorTeamMember<32>,
+/// and the elected lane writes val to shared memory itself through
+/// impl_team_elected_broadcast, because team_broadcast reads it from the first
+/// lane of the first team thread.
+template <class VectorLength, class TeamMember, class FunctorType,
+          class ValueType>
+KOKKOS_INLINE_FUNCTION void cuda_team_single(VectorLength vector_length,
+                                             TeamMember const& member,
+                                             const FunctorType& lambda,
+                                             ValueType& val) {
+  (void)vector_length;
+  (void)member;
+  (void)lambda;
+  (void)val;
+  KOKKOS_IF_ON_DEVICE((
+      if constexpr (cuda_vector_length_is_one_v<VectorLength>) {
+        if (threadIdx.y == 0) {
+          lambda(val);
+        }
+        member.team_broadcast(val, 0);
+      } else if constexpr (cuda_vector_length_is_warp_v<VectorLength>) {
+        member.impl_team_elected_broadcast(lambda, val);
+      } else {
+        if (threadIdx.x == 0 && threadIdx.y == 0) {
+          lambda(val);
+        }
+        member.team_broadcast(val, 0);
+      }))
+}
+
 }  // namespace Impl
 
 template <class FunctorType>
@@ -1809,9 +1869,8 @@ KOKKOS_INLINE_FUNCTION void single(
   (void)lambda;
   (void)val;
   KOKKOS_IF_ON_DEVICE(
-      (if (threadIdx.x == 0 && threadIdx.y == 0) { lambda(val); }
-
-       single_struct.team_member.team_broadcast(val, 0);))
+      (Impl::cuda_team_single(blockDim.x, single_struct.team_member, lambda,
+                              val);))
 }
 
 template <int VectorLength, class FunctorType, class ValueType>
@@ -1823,9 +1882,8 @@ KOKKOS_INLINE_FUNCTION void single(
   (void)lambda;
   (void)val;
   KOKKOS_IF_ON_DEVICE(
-      (if (threadIdx.x == 0 && threadIdx.y == 0) { lambda(val); }
-
-       single_struct.team_member.team_broadcast(val, 0);))
+      (Impl::cuda_team_single(Impl::CudaStaticVectorLength<VectorLength>{},
+                              single_struct.team_member, lambda, val);))
 }
 
 }  // namespace Kokkos

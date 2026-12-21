@@ -1298,6 +1298,7 @@ enum class VectorOperationCheck {
   single_complex_broadcast,
   single_once,
   team_single_broadcast,
+  team_single_complex_broadcast,
   team_single_once,
   vector_for,
   vector_count_reduce,
@@ -1315,6 +1316,7 @@ constexpr const char *vector_operation_check_names[] = {
     "single(PerThread) broadcast of complex",
     "single(PerThread) runs once",
     "single(PerTeam) broadcast",
+    "single(PerTeam) broadcast of complex",
     "single(PerTeam) runs once",
     "parallel_for",
     "parallel_reduce over ThreadVectorRange(team, count)",
@@ -1386,6 +1388,16 @@ void run_vector_operations(int begin, int end) {
             team_single_value);
         check(Check::team_single_broadcast,
               team_single_value == end + league_rank);
+
+        complex_t team_single_complex;
+        Kokkos::single(
+            Kokkos::PerTeam(team),
+            [&](complex_t &val) {
+              val = complex_contribution(end + league_rank);
+            },
+            team_single_complex);
+        check(Check::team_single_complex_broadcast,
+              team_single_complex == complex_contribution(end + league_rank));
 
         Kokkos::single(Kokkos::PerTeam(team), [&]() {
           Kokkos::atomic_add(&team_single_counts(league_rank), 1);
