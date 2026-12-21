@@ -25,17 +25,20 @@ namespace Impl {
  *   (a) threads with same threadIdx.y have same value
  *   (b) blockDim.x == power of two
  *   (c) blockDim.z == 1
+ *
+ *  The overloads taking vector_length accept blockDim.x or a constant equal
+ *  to it.
  */
 
-template <class ValueType, class ReducerType>
+template <class VectorLength, class ValueType, class ReducerType>
 __device__ inline void cuda_intra_warp_reduction(
-    ValueType& result, const ReducerType& reducer,
-    const uint32_t max_active_thread = blockDim.y) {
+    VectorLength vector_length, ValueType& result, const ReducerType& reducer,
+    const uint32_t max_active_thread) {
   unsigned int shift = 1;
 
   // Reduce over values from threads with different threadIdx.y
-  while (blockDim.x * shift < 32) {
-    const ValueType tmp = shfl_down(result, blockDim.x * shift, 32u);
+  while (vector_length * shift < 32) {
+    const ValueType tmp = shfl_down(result, vector_length * shift, 32u);
     // Only join if upper thread is active (this allows non power of two for
     // blockDim.y
     if (threadIdx.y + shift < max_active_thread) reducer.join(&result, &tmp);
@@ -46,9 +49,17 @@ __device__ inline void cuda_intra_warp_reduction(
 }
 
 template <class ValueType, class ReducerType>
-__device__ inline void cuda_inter_warp_reduction(
-    ValueType& value, const ReducerType& reducer,
-    const int max_active_thread = blockDim.y) {
+__device__ inline void cuda_intra_warp_reduction(
+    ValueType& result, const ReducerType& reducer,
+    const uint32_t max_active_thread = blockDim.y) {
+  cuda_intra_warp_reduction(blockDim.x, result, reducer, max_active_thread);
+}
+
+template <class VectorLength, class ValueType, class ReducerType>
+__device__ inline void cuda_inter_warp_reduction(VectorLength vector_length,
+                                                 ValueType& value,
+                                                 const ReducerType& reducer,
+                                                 const int max_active_thread) {
   constexpr int step_width = 4;
   // Depending on the ValueType, __shared__ memory must be aligned up to 8byte
   // boundaries. The reason not to use ValueType directly is that for types with
@@ -57,7 +68,7 @@ __device__ inline void cuda_inter_warp_reduction(
                                                : alignof(double))
       __shared__ double sh_result[(sizeof(ValueType) + 7) / 8 * step_width];
   ValueType* result = (ValueType*)&sh_result;
-  const int step    = 32 / blockDim.x;
+  const int step    = 32 / vector_length;
   int shift         = step_width;
   const int id      = threadIdx.y % step == 0 ? threadIdx.y / step : 65000;
   if (id < step_width) {
@@ -79,11 +90,26 @@ __device__ inline void cuda_inter_warp_reduction(
 }
 
 template <class ValueType, class ReducerType>
+__device__ inline void cuda_inter_warp_reduction(
+    ValueType& value, const ReducerType& reducer,
+    const int max_active_thread = blockDim.y) {
+  cuda_inter_warp_reduction(blockDim.x, value, reducer, max_active_thread);
+}
+
+template <class VectorLength, class ValueType, class ReducerType>
+__device__ inline void cuda_intra_block_reduction(VectorLength vector_length,
+                                                  ValueType& value,
+                                                  const ReducerType& reducer,
+                                                  const int max_active_thread) {
+  cuda_intra_warp_reduction(vector_length, value, reducer, max_active_thread);
+  cuda_inter_warp_reduction(vector_length, value, reducer, max_active_thread);
+}
+
+template <class ValueType, class ReducerType>
 __device__ inline void cuda_intra_block_reduction(
     ValueType& value, const ReducerType& reducer,
     const int max_active_thread = blockDim.y) {
-  cuda_intra_warp_reduction(value, reducer, max_active_thread);
-  cuda_inter_warp_reduction(value, reducer, max_active_thread);
+  cuda_intra_block_reduction(blockDim.x, value, reducer, max_active_thread);
 }
 
 template <class FunctorType>
