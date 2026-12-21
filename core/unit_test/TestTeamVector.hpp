@@ -1307,6 +1307,7 @@ enum class VectorOperationCheck {
   team_vector_for,
   team_vector_reduce,
   team_vector_max,
+  team_vector_complex_reduce,
   team_thread_reduce,
   count
 };
@@ -1325,6 +1326,7 @@ constexpr const char *vector_operation_check_names[] = {
     "parallel_for over TeamVectorRange",
     "parallel_reduce over TeamVectorRange",
     "parallel_reduce over TeamVectorRange with Max",
+    "parallel_reduce of complex over TeamVectorRange",
     "parallel_reduce over TeamThreadRange",
 };
 static_assert(std::size(vector_operation_check_names) ==
@@ -1457,6 +1459,16 @@ void run_vector_operations(int begin, int end) {
         check(Check::team_vector_max,
               begin == end || team_vector_max == end - 1);
 
+        complex_t team_vector_complex;
+        Kokkos::parallel_reduce(
+            Kokkos::TeamVectorRange(team, begin, end),
+            [&](const int i, complex_t &val) {
+              val += complex_contribution(i);
+            },
+            team_vector_complex);
+        check(Check::team_vector_complex_reduce,
+              team_vector_complex == complex_range_sum(begin, end));
+
         // The Cuda StaticVectorLength member type has no overload for this, so
         // it uses the CudaTeamMember one.
         long team_thread_sum = 0;
@@ -1558,9 +1570,22 @@ constexpr const char *reducer_check_names[] = {
 static_assert(std::size(reducer_check_names) ==
               static_cast<std::size_t>(ReducerCheck::count));
 
-/// Built-in reducers and scans over ThreadVectorRange [begin, end). Every
-/// vector lane checks its result.
-template <class T, class Policy>
+/// The range run_reducers reduces over.
+enum class ReducerRange { thread_vector, team_vector };
+
+template <ReducerRange Range, class Member>
+KOKKOS_INLINE_FUNCTION auto make_reducer_range(const Member &team, int begin,
+                                               int end) {
+  if constexpr (Range == ReducerRange::thread_vector) {
+    return Kokkos::ThreadVectorRange(team, begin, end);
+  } else {
+    return Kokkos::TeamVectorRange(team, begin, end);
+  }
+}
+
+/// Built-in reducers over ThreadVectorRange or TeamVectorRange [begin, end),
+/// and scans over ThreadVectorRange. Every vector lane checks its result.
+template <class T, class Policy, ReducerRange Range>
 void run_reducers(int begin, int end) {
   using member_t = typename Policy::member_type;
   using Check    = ReducerCheck;
@@ -1570,7 +1595,7 @@ void run_reducers(int begin, int end) {
   Kokkos::parallel_for(
       make_policy<Policy>(), KOKKOS_LAMBDA(const member_t &team) {
         using E    = Expected<T>;
-        auto range = Kokkos::ThreadVectorRange(team, begin, end);
+        auto range = make_reducer_range<Range>(team, begin, end);
         auto check = [&](const Check id, const bool ok) {
           if (!ok) Kokkos::atomic_add(&errors(static_cast<int>(id)), 1);
         };
@@ -1619,42 +1644,47 @@ void run_reducers(int begin, int end) {
           check(Check::bor, bor == E::bor(begin, end));
         }
 
-        Kokkos::parallel_scan(range, [&](const int i, T &v, const bool final) {
-          if (final) check(Check::scan, v == E::sum(begin, i));
-          v += sum_value<T>(i);
-        });
+        // Cuda has no TeamVectorRange parallel_scan.
+        if constexpr (Range == ReducerRange::thread_vector) {
+          Kokkos::parallel_scan(range,
+                                [&](const int i, T &v, const bool final) {
+                                  if (final)
+                                    check(Check::scan, v == E::sum(begin, i));
+                                  v += sum_value<T>(i);
+                                });
 
-        T scanned_sum{};
-        Kokkos::parallel_scan(
-            range,
-            [&](const int i, T &v, const bool final) {
-              if (final) check(Check::scan_total, v == E::sum(begin, i));
-              v += sum_value<T>(i);
-            },
-            scanned_sum);
-        check(Check::scan_total, scanned_sum == E::sum(begin, end));
+          T scanned_sum{};
+          Kokkos::parallel_scan(
+              range,
+              [&](const int i, T &v, const bool final) {
+                if (final) check(Check::scan_total, v == E::sum(begin, i));
+                v += sum_value<T>(i);
+              },
+              scanned_sum);
+          check(Check::scan_total, scanned_sum == E::sum(begin, end));
 
-        T scanned_max{};
-        Kokkos::parallel_scan(
-            range,
-            [&](const int i, T &v, const bool final) {
-              if (final) check(Check::scan_max, v == E::max(begin, i));
-              if (minmax_value<T>(i) > v) v = minmax_value<T>(i);
-            },
-            Kokkos::Max<T>(scanned_max));
-        check(Check::scan_max, scanned_max == E::max(begin, end));
+          T scanned_max{};
+          Kokkos::parallel_scan(
+              range,
+              [&](const int i, T &v, const bool final) {
+                if (final) check(Check::scan_max, v == E::max(begin, i));
+                if (minmax_value<T>(i) > v) v = minmax_value<T>(i);
+              },
+              Kokkos::Max<T>(scanned_max));
+          check(Check::scan_max, scanned_max == E::max(begin, end));
+        }
       });
 
   expect_no_errors(errors, reducer_check_names, test_vector_length<Policy>,
                    begin, end);
 }
 
-template <class T>
+template <class T, ReducerRange Range>
 void check_reducers_all_policies() {
-  for_each_range<runtime_policy>(run_reducers<T, runtime_policy>);
-  for_each_range<static_policy<1>>(run_reducers<T, static_policy<1>>);
-  for_each_range<static_policy<8>>(run_reducers<T, static_policy<8>>);
-  for_each_range<static_policy<32>>(run_reducers<T, static_policy<32>>);
+  for_each_range<runtime_policy>(run_reducers<T, runtime_policy, Range>);
+  for_each_range<static_policy<1>>(run_reducers<T, static_policy<1>, Range>);
+  for_each_range<static_policy<8>>(run_reducers<T, static_policy<8>, Range>);
+  for_each_range<static_policy<32>>(run_reducers<T, static_policy<32>, Range>);
 }
 }  // namespace
 
@@ -1662,9 +1692,17 @@ void check_reducers_all_policies() {
 /// StaticVectorLength, for types covering sub-word (int8_t), 32-bit (int) and
 /// 64-bit (double) shuffles.
 TEST(TEST_CATEGORY, thread_vector_static_vector_length_reducers) {
-  check_reducers_all_policies<std::int8_t>();
-  check_reducers_all_policies<int>();
-  check_reducers_all_policies<double>();
+  check_reducers_all_policies<std::int8_t, ReducerRange::thread_vector>();
+  check_reducers_all_policies<int, ReducerRange::thread_vector>();
+  check_reducers_all_policies<double, ReducerRange::thread_vector>();
+}
+
+/// Built-in reducers over TeamVectorRange under each StaticVectorLength, for
+/// the same types.
+TEST(TEST_CATEGORY, team_vector_static_vector_length_reducers) {
+  check_reducers_all_policies<std::int8_t, ReducerRange::team_vector>();
+  check_reducers_all_policies<int, ReducerRange::team_vector>();
+  check_reducers_all_policies<double, ReducerRange::team_vector>();
 }
 
 namespace {
